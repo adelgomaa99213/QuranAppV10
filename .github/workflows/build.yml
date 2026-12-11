@@ -12,7 +12,7 @@ on:
         default: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -26,26 +26,37 @@ jobs:
       - name: 1. سحب كود المشروع
         uses: actions/checkout@v4
 
-      # المشروع يُرفع كملف QuranApp.zip في جذر المستودع
-      - name: 2. فك ضغط QuranApp.zip
+      # يدعم 3 أشكال للرفع: (أ) ملفات المشروع في الجذر، (ب) المشروع داخل مجلد فرعي مثل QuranApp/،
+      # (ج) ملف QuranApp.zip في الجذر. في كل الحالات تُنقل ملفات المشروع إلى الجذر قبل البناء.
+      - name: 2. تجهيز المشروع (فك الضغط / إيجاد مجلد Gradle تلقائيًا)
         run: |
-          if [ ! -f "QuranApp.zip" ]; then
-            echo "لا يوجد QuranApp.zip — سيُبنى المشروع من الملفات الموجودة في المستودع"
-            exit 0
+          # أي ملف .zip في الجذر (QuranApp.zip أو Quran14.zip ...) يُفك ويُنقل محتواه إلى الجذر
+          for Z in ./*.zip; do
+            [ -f "$Z" ] || continue
+            echo "فك الضغط: $Z"
+            rm -rf _unz && mkdir -p _unz
+            unzip -q "$Z" -d _unz
+            SRC="$(dirname "$(find _unz -maxdepth 3 -name settings.gradle.kts | head -1)")"
+            [ -d "$SRC" ] || SRC=_unz
+            rsync -a "$SRC"/ .
+            rm -rf _unz
+            break
+          done
+          if [ ! -f settings.gradle.kts ] && [ ! -f settings.gradle ]; then
+            FOUND="$(find . -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path './.git/*' -not -path './_unz/*' | head -1)"
+            if [ -n "$FOUND" ]; then
+              DIR="$(dirname "$FOUND")"
+              echo "وُجد مشروع Gradle داخل: $DIR — سيتم نقل محتوياته إلى جذر المستودع"
+              rsync -a --exclude='.git' "$DIR"/ .
+            fi
           fi
-          rm -rf _unz && mkdir -p _unz
-          unzip -q "QuranApp.zip" -d _unz
-          # الأرشيف قد يحتوي مجلد QuranApp أو ملفات المشروع مباشرة
-          SRC=_unz/QuranApp
-          [ -d "$SRC" ] || SRC=_unz
-          # ننسخ كل شيء بما فيه .github حتى يصل تحديث الـ workflow نفسه مع الأرشيف
-          rsync -a "$SRC"/ .
-          rm -rf _unz
-          if [ ! -f settings.gradle.kts ]; then
-            echo "::error::لم أجد ملفات المشروع بعد فك الضغط — تأكد أن QuranApp.zip يحتوي المشروع كاملاً"
+          if [ ! -f settings.gradle.kts ] && [ ! -f settings.gradle ]; then
+            echo "::error::لا يوجد settings.gradle.kts في المستودع. ارفع محتويات مجلد QuranApp (وليس ملفات أخرى) أو ارفع QuranApp.zip في الجذر."
+            echo "محتوى المستودع:"; ls -la; find . -maxdepth 2 -not -path './.git*' | head -50
             exit 1
           fi
-          echo "تم فك الضغط: $(find app/src/main -type f | wc -l) ملفاً في app/src/main"
+          echo "جذر المشروع: $(pwd)"
+          echo "ملفات app/src/main: $(find app/src/main -type f 2>/dev/null | wc -l)"
           echo "سكربت الصوت: $(find . -name fetch_audio.sh -not -path './.git/*' | head -1)"
 
       - name: 3. إعداد بيئة الجافا (JDK 17)
@@ -53,6 +64,29 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+
+      # الخط العثماني (KFGQPC Hafs): يُرسم به رقم الآية كرمز مدمج داخل النص ويستقيم ضبط الأسطر.
+      # إن وُجد الملف في المشروع يُستعمل كما هو؛ وإلا يُنزَّل هنا. فشل التنزيل لا يوقف البناء.
+      - name: 3أ. تنزيل الخط العثماني (إن لم يكن موجوداً)
+        continue-on-error: true
+        run: |
+          F=app/src/main/assets/fonts/uthmanic_hafs.ttf
+          if [ -f "$F" ] && [ "$(stat -c%s "$F")" -gt 100000 ]; then
+            echo "الخط موجود في المشروع: $(stat -c%s "$F") بايت"; exit 0
+          fi
+          mkdir -p app/src/main/assets/fonts
+          for URL in \
+            "https://cdn.jsdelivr.net/gh/thetruetruth/quran-data-kfgqpc@main/hafs/font/hafs.18.ttf" \
+            "https://static-cdn.tarteel.ai/qul/fonts/UthmanicHafs_V22.ttf"; do
+            echo "محاولة: $URL"
+            if curl -fsSL --retry 3 --max-time 120 -o /tmp/hafs.ttf "$URL" \
+               && [ "$(stat -c%s /tmp/hafs.ttf)" -gt 100000 ] \
+               && od -An -tx1 -N4 /tmp/hafs.ttf | tr -d ' \n' | grep -qE '^(00010000|74727565|4f54544f)$'; then
+              cp /tmp/hafs.ttf "$F"
+              echo "تم تنزيل الخط العثماني: $(stat -c%s "$F") بايت"; exit 0
+            fi
+          done
+          echo "::warning::تعذّر تنزيل الخط العثماني؛ سيعمل التطبيق بخط النظام ورقم الآية المرسوم. ضع uthmanic_hafs.ttf في app/src/main/assets/fonts/ يدوياً."
 
       - name: 4. تثبيت أداة تحويل الصوت (FFmpeg)
         if: env.WITH_AUDIO == 'true'
@@ -158,9 +192,26 @@ jobs:
             exit 1
           fi
 
-      - name: 12. رفع ملف APK الجاهز للتحميل
-        uses: actions/upload-artifact@v4
+      - name: 12. تسمية ملف APK
+        run: |
+          mkdir -p dist
+          NAME="QuranApp-${{ env.WITH_AUDIO == 'true' && 'Full-With-Audio' || 'Light-No-Audio' }}"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/$NAME.apk"
+          echo "APK_NAME=$NAME" >> $GITHUB_ENV
+          ls -lh dist
+
+      # يُرفع ملف APK مباشرة بدون ضغط (archive: false) فيُحمَّل بصيغة .apk
+      - name: 13. رفع ملف APK (بدون ضغط)
+        uses: actions/upload-artifact@v7
         with:
-          name: QuranApp-${{ env.WITH_AUDIO == 'true' && 'Full-With-Audio' || 'Light-No-Audio' }}
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: dist/${{ env.APK_NAME }}.apk
+          archive: false
           if-no-files-found: error
+
+      # نسخة إضافية في صفحة Releases برابط تحميل .apk مباشر
+      - name: 14. نشر APK في صفحة Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: QuranApp build ${{ github.run_number }}
+          files: dist/${{ env.APK_NAME }}.apk
