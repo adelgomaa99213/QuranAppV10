@@ -1,0 +1,9 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+build/
+.DS_Store
+# الصوت يُولَّد داخل GitHub Actions ولا يُرفع للمستودع
+app/src/main/assets/audio/*.opus
+app/src/main/assets/audio/*.mp3
